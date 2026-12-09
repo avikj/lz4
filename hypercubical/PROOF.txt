@@ -1,0 +1,16 @@
+# hyperactivity toolchain: kernel src/*.c byte-identical to avikj/hyperactivity db0ed75 (2026-12-09), built with `make build/cubical`
+# lz4 at 0f21543. command, run from a scratch directory:
+$ CUBICAL_NOCACHE=1 $HX/build/cubical --read $HX/lib/core.hypercubical
+189 passed, 0 failed; 2870001 interaction steps performed; 23922 cells live; 2708 payloads live
+
+$ CUBICAL_NOCACHE=1 $HX/build/cubical --read $HX/lib/core.hypercubical lz4/hypercubical/rvl.hypercubical
+rvl true (cons #255 (cons #255 (cons #10 nil)))
+  = rv #520 #3   [104 steps, 3 cells]
+rvl true (cons #255 (cons #255 nil))
+  = rv #4294967295 #2   [62 steps, 3 cells]
+rvl-run true #8421504 #127
+  = #2147483647   [320017160 steps, 1 cells]
+rvl-run true #8421504 #128
+  = #4294967295   [320017166 steps, 1 cells]
+223 passed, 0 failed; 6717701045 interaction steps performed; 38610 cells live; 2792 payloads live
+# 223 - 189 = 34: every declaration in rvl.hypercubical checked, 0 failed. a false statement in place of any of them is a FAIL line and a nonzero failed count.

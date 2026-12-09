@@ -1,0 +1,787 @@
+-- rvl.hypercubical — read_variable_length (lib/lz4.c:2259-2289 at 0f21543), the decoder of the
+-- 255-continued length fields of the lz4 block format (doc/lz4_Block_format.md: a literal or match
+-- length past its 4-bit token nibble goes on in bytes, each 255 meaning "add 255 and read on"), and
+-- the encoder loop that writes them (lib/lz4.c:1246-1250). Rvl_t is size_t: modelled at width 64,
+-- and at width 32, where the accumulator check `length > (Rvl_t)(-1)/2` is live. a length is a word
+-- reduced mod 2^w after every add, as the c's unsigned arithmetic is.
+-- proved: the decoder is the c on 600 random inputs at both widths; the 32-bit add never wraps before
+-- the check; at 32 bits acceptance is exactly value ≤ 2^31-1, checked for every run length within
+-- 64 of the edge and every final byte, with the accumulator computed over the full 8,421,440
+-- leading bytes of 255; the error value (Rvl_t)(-1) is out of reach of an accepted value at either
+-- width; decoding inverts the encoder for every length 0 .. 20,000; and the longest literal
+-- extension the compressor writes (LZ4_MAX_INPUT_SIZE - 15) decodes at 32 bits.
+-- bsd 2-clause license, as the rest of lib/ (lib/LICENSE).
+
+or : Bool → Bool → Bool
+or a b = if a then true else b
+
+-- ── 1. the width ──────────────────────────────────────────────────────────────────
+-- narrow = true: Rvl_t is 32 bits (sizeof(length) < 8), false: 64
+modulus : Bool → Word
+modulus narrow = if narrow then #4294967296 else #18446744073709551616
+
+wrap : Bool → Word → Word
+wrap narrow x = %wmod x (modulus narrow)
+
+-- rvl_error = (Rvl_t)(-1)
+rvl-error : Bool → Word
+rvl-error narrow = %wsub (modulus narrow) #1
+
+-- (Rvl_t)(-1)/2
+half : Bool → Word
+half narrow = %wdiv (rvl-error narrow) #2
+
+-- ── 2. the decoder, clause for clause ───────────────────────────────────────────────
+-- what it returns and how far it moved *ipPtr
+data RV = rv (len used : Word)
+
+rv-len : RV → Word
+rv-len (rv l u) = l
+
+-- one byte of the do-loop: `length += s`, then the 32-bit-only accumulator check
+add-byte : Bool → Word → Word → Opt Word
+add-byte narrow acc s =
+  let a = wrap narrow (%wadd acc s)
+  in if andB narrow (%wlt (half narrow) a) then none else some a
+
+-- the do-loop over what is left before ilimit; `used` counts bytes read
+rvl-loop : Bool → Word → Word → List Word → RV
+rvl-loop narrow acc u nil = rv (rvl-error narrow) u
+rvl-loop narrow acc u (cons s r) = case add-byte narrow acc s of
+  none → rv (rvl-error narrow) (%wadd u #1)
+  some a → (if %weq s #255 then rvl-loop narrow a (%wadd u #1) r else rv a (%wadd u #1))
+
+-- the first byte: limit reached is an error; below 255 it is the length
+rvl : Bool → List Word → RV
+rvl narrow nil = rv (rvl-error narrow) #0
+rvl narrow (cons s r) = if %weq s #255 then rvl-loop narrow #255 #1 r else rv s #1
+
+-- ── 3. agreement with the c ─────────────────────────────────────────────────────────
+-- 600 inputs of 0..6 bytes before ilimit (each byte 255 with odds 2/3), run through the function
+-- compiled with gcc verbatim (Rvl_t = size_t) and with Rvl_t = uint32_t; expected: value and bytes
+-- consumed at 64 and at 32 bits
+data RX = rx (bytes : List Word) (r64 u64 r32 u32 : Word)
+
+rx-ok : RX → Bool
+rx-ok (rx bs r64 u64 r32 u32) =
+  case rvl false bs of
+    rv l u → (case rvl true bs of
+                rv l2 u2 → andB (andB (%weq l r64) (%weq u u64)) (andB (%weq l2 r32) (%weq u2 u32)))
+
+all-rx : List RX → Bool
+all-rx nil = true
+all-rx (cons x r) = andB (rx-ok x) (all-rx r)
+
+inputs-from-c : List RX
+inputs-from-c =
+  (cons (rx (cons #27 (cons #126 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #27 #1 #27 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #202 (cons #237 (cons #255 (cons #255 nil))))) #457 #2 #457 #2)
+  (cons (rx (cons #147 (cons #255 nil)) #147 #1 #147 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #72 (cons #255 (cons #255 nil)))) #327 #2 #327 #2)
+  (cons (rx (cons #232 (cons #102 (cons #140 (cons #255 (cons #104 nil))))) #232 #1 #232 #1)
+  (cons (rx (cons #179 (cons #67 (cons #255 (cons #255 (cons #255 nil))))) #179 #1 #179 #1)
+  (cons (rx (cons #205 (cons #255 (cons #46 nil))) #205 #1 #205 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #77 (cons #197 nil))))) #842 #4 #842 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #133 nil) #133 #1 #133 #1)
+  (cons (rx (cons #107 (cons #255 (cons #255 (cons #255 (cons #98 nil))))) #107 #1 #107 #1)
+  (cons (rx (cons #255 (cons #255 (cons #254 (cons #255 (cons #255 (cons #255 nil)))))) #764 #3 #764 #3)
+  (cons (rx (cons #56 (cons #28 (cons #148 (cons #238 (cons #255 (cons #255 nil)))))) #56 #1 #56 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #244 (cons #255 nil)))))) #1264 #5 #1264 #5)
+  (cons (rx (cons #151 (cons #255 (cons #160 (cons #255 (cons #255 nil))))) #151 #1 #151 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #223 (cons #155 (cons #255 (cons #255 (cons #255 nil)))))) #478 #2 #478 #2)
+  (cons (rx (cons #26 (cons #255 (cons #150 (cons #255 (cons #108 (cons #255 nil)))))) #26 #1 #26 #1)
+  (cons (rx (cons #255 (cons #109 (cons #255 (cons #255 nil)))) #364 #2 #364 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #240 (cons #255 nil))) #495 #2 #495 #2)
+  (cons (rx (cons #100 (cons #255 nil)) #100 #1 #100 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #56 (cons #255 nil)))))) #1076 #5 #1076 #5)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #250 nil)))))) #1525 #6 #1525 #6)
+  (cons (rx (cons #255 (cons #140 (cons #216 nil))) #395 #2 #395 #2)
+  (cons (rx (cons #21 nil) #21 #1 #21 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #163 (cons #255 (cons #255 (cons #223 nil))))) #418 #2 #418 #2)
+  (cons (rx (cons #255 (cons #133 nil)) #388 #2 #388 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #198 (cons #255 nil)) #198 #1 #198 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #119 nil)))))) #1394 #6 #1394 #6)
+  (cons (rx (cons #255 (cons #214 (cons #50 (cons #255 (cons #255 nil))))) #469 #2 #469 #2)
+  (cons (rx (cons #255 (cons #255 (cons #15 (cons #255 (cons #213 nil))))) #525 #3 #525 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #184 (cons #54 (cons #255 nil)))) #439 #2 #439 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #75 (cons #255 (cons #157 (cons #144 (cons #255 nil)))))) #330 #2 #330 #2)
+  (cons (rx (cons #255 (cons #255 (cons #110 nil))) #620 #3 #620 #3)
+  (cons (rx (cons #148 (cons #255 (cons #255 (cons #1 nil)))) #148 #1 #148 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #194 (cons #21 (cons #255 (cons #28 nil)))) #194 #1 #194 #1)
+  (cons (rx (cons #255 (cons #149 (cons #255 nil))) #404 #2 #404 #2)
+  (cons (rx (cons #255 (cons #255 (cons #145 nil))) #655 #3 #655 #3)
+  (cons (rx (cons #10 (cons #112 (cons #168 nil))) #10 #1 #10 #1)
+  (cons (rx (cons #255 (cons #255 (cons #67 (cons #255 (cons #255 nil))))) #577 #3 #577 #3)
+  (cons (rx (cons #243 (cons #255 (cons #255 (cons #205 nil)))) #243 #1 #243 #1)
+  (cons (rx (cons #231 nil) #231 #1 #231 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #76 nil))))) #1096 #5 #1096 #5)
+  (cons (rx (cons #161 (cons #255 nil)) #161 #1 #161 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #20 (cons #255 nil))) #275 #2 #275 #2)
+  (cons (rx (cons #252 (cons #19 (cons #254 (cons #255 (cons #255 (cons #255 nil)))))) #252 #1 #252 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #83 (cons #255 nil)) #83 #1 #83 #1)
+  (cons (rx (cons #207 (cons #255 (cons #3 (cons #108 nil)))) #207 #1 #207 #1)
+  (cons (rx (cons #255 (cons #50 (cons #255 (cons #255 (cons #62 (cons #255 nil)))))) #305 #2 #305 #2)
+  (cons (rx (cons #255 (cons #140 (cons #255 (cons #255 (cons #255 (cons #176 nil)))))) #395 #2 #395 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #214 (cons #255 (cons #255 (cons #48 (cons #186 nil))))) #214 #1 #214 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #206 (cons #218 nil))) #461 #2 #461 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #250 (cons #255 nil)) #250 #1 #250 #1)
+  (cons (rx (cons #9 (cons #255 (cons #99 (cons #9 nil)))) #9 #1 #9 #1)
+  (cons (rx (cons #220 (cons #255 (cons #255 (cons #255 (cons #40 nil))))) #220 #1 #220 #1)
+  (cons (rx (cons #124 nil) #124 #1 #124 #1)
+  (cons (rx (cons #255 (cons #255 (cons #253 (cons #83 nil)))) #763 #3 #763 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #149 (cons #255 (cons #236 (cons #255 nil))))) #404 #2 #404 #2)
+  (cons (rx (cons #114 (cons #255 (cons #255 (cons #117 (cons #67 nil))))) #114 #1 #114 #1)
+  (cons (rx (cons #19 (cons #255 (cons #255 (cons #255 nil)))) #19 #1 #19 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #66 (cons #255 nil)) #66 #1 #66 #1)
+  (cons (rx (cons #167 (cons #255 (cons #255 (cons #162 (cons #255 nil))))) #167 #1 #167 #1)
+  (cons (rx (cons #63 (cons #244 (cons #255 (cons #255 nil)))) #63 #1 #63 #1)
+  (cons (rx (cons #193 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #193 #1 #193 #1)
+  (cons (rx (cons #56 (cons #55 nil)) #56 #1 #56 #1)
+  (cons (rx (cons #255 (cons #255 (cons #19 (cons #255 (cons #72 (cons #255 nil)))))) #529 #3 #529 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #143 (cons #255 nil))))) #908 #4 #908 #4)
+  (cons (rx (cons #136 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #136 #1 #136 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #33 (cons #90 (cons #185 (cons #255 nil)))))) #543 #3 #543 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #8 (cons #34 (cons #255 (cons #255 nil))))) #263 #2 #263 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #212 (cons #255 (cons #146 (cons #175 (cons #255 (cons #255 nil)))))) #212 #1 #212 #1)
+  (cons (rx (cons #131 (cons #182 (cons #101 nil))) #131 #1 #131 #1)
+  (cons (rx (cons #255 (cons #88 nil)) #343 #2 #343 #2)
+  (cons (rx (cons #255 (cons #46 (cons #159 (cons #255 nil)))) #301 #2 #301 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #156 nil)))) #921 #4 #921 #4)
+  (cons (rx (cons #255 (cons #255 (cons #199 (cons #255 (cons #165 (cons #255 nil)))))) #709 #3 #709 #3)
+  (cons (rx (cons #255 (cons #211 nil)) #466 #2 #466 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #67 nil) #67 #1 #67 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #144 (cons #255 (cons #255 nil))))) #654 #3 #654 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #226 (cons #0 nil))) #481 #2 #481 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #81 (cons #255 (cons #255 (cons #255 nil)))) #81 #1 #81 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #94 (cons #255 (cons #255 (cons #40 (cons #147 nil)))))) #349 #2 #349 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #220 (cons #247 (cons #255 (cons #255 (cons #255 nil)))))) #475 #2 #475 #2)
+  (cons (rx (cons #255 (cons #255 (cons #223 (cons #255 (cons #255 nil))))) #733 #3 #733 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #87 (cons #255 nil))))) #852 #4 #852 #4)
+  (cons (rx (cons #4 (cons #255 nil)) #4 #1 #4 #1)
+  (cons (rx (cons #255 (cons #167 (cons #116 nil))) #422 #2 #422 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #74 (cons #5 (cons #252 nil)))))) #839 #4 #839 #4)
+  (cons (rx (cons #175 (cons #255 (cons #115 nil))) #175 #1 #175 #1)
+  (cons (rx (cons #215 (cons #78 (cons #233 nil))) #215 #1 #215 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #112 (cons #255 (cons #255 nil)))) #367 #2 #367 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #90 (cons #127 (cons #3 nil)))) #345 #2 #345 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #2 (cons #255 (cons #255 (cons #214 nil)))) #2 #1 #2 #1)
+  (cons (rx (cons #235 (cons #143 (cons #255 (cons #135 (cons #255 nil))))) #235 #1 #235 #1)
+  (cons (rx (cons #255 (cons #255 (cons #84 (cons #11 nil)))) #594 #3 #594 #3)
+  (cons (rx (cons #126 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #126 #1 #126 #1)
+  (cons (rx (cons #255 (cons #214 nil)) #469 #2 #469 #2)
+  (cons (rx (cons #255 (cons #255 (cons #46 (cons #29 (cons #255 nil))))) #556 #3 #556 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #239 nil))))) #1259 #5 #1259 #5)
+  (cons (rx (cons #20 (cons #243 (cons #136 (cons #255 (cons #168 (cons #255 nil)))))) #20 #1 #20 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #126 nil)) #381 #2 #381 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #17 (cons #255 (cons #149 nil))) #17 #1 #17 #1)
+  (cons (rx (cons #255 (cons #111 (cons #255 (cons #101 (cons #55 nil))))) #366 #2 #366 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #61 (cons #178 nil)) #61 #1 #61 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #170 (cons #172 (cons #255 (cons #255 (cons #255 nil))))) #170 #1 #170 #1)
+  (cons (rx (cons #255 (cons #255 (cons #170 (cons #255 (cons #255 (cons #148 nil)))))) #680 #3 #680 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #81 (cons #255 (cons #255 nil)))) #336 #2 #336 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #38 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #38 #1 #38 #1)
+  (cons (rx (cons #255 (cons #255 (cons #32 nil))) #542 #3 #542 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #13 (cons #182 (cons #255 nil)))))) #778 #4 #778 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #205 (cons #72 (cons #109 nil))))) #715 #3 #715 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #118 (cons #163 (cons #255 (cons #255 (cons #255 nil)))))) #373 #2 #373 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #34 (cons #255 nil)) #34 #1 #34 #1)
+  (cons (rx (cons #39 nil) #39 #1 #39 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #193 (cons #255 (cons #255 (cons #56 nil)))))) #703 #3 #703 #3)
+  (cons (rx (cons #99 (cons #206 nil)) #99 #1 #99 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #0 nil) #0 #1 #0 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #207 nil)))) #972 #4 #972 #4)
+  (cons (rx (cons #255 (cons #70 (cons #255 (cons #255 nil)))) #325 #2 #325 #2)
+  (cons (rx (cons #238 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #238 #1 #238 #1)
+  (cons (rx (cons #224 (cons #234 (cons #255 nil))) #224 #1 #224 #1)
+  (cons (rx (cons #255 (cons #197 (cons #93 nil))) #452 #2 #452 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #163 nil) #163 #1 #163 #1)
+  (cons (rx (cons #132 nil) #132 #1 #132 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #114 (cons #255 nil)))))) #1134 #5 #1134 #5)
+  (cons (rx (cons #255 (cons #189 (cons #255 nil))) #444 #2 #444 #2)
+  (cons (rx (cons #186 (cons #91 (cons #255 (cons #103 (cons #255 (cons #255 nil)))))) #186 #1 #186 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #77 (cons #255 (cons #255 nil))) #77 #1 #77 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #68 nil)))) #833 #4 #833 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #1 (cons #255 (cons #255 nil)))) #256 #2 #256 #2)
+  (cons (rx (cons #79 (cons #255 (cons #255 (cons #31 nil)))) #79 #1 #79 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #229 (cons #255 (cons #255 nil))) #229 #1 #229 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #65 (cons #255 (cons #255 (cons #255 (cons #188 nil))))) #65 #1 #65 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #136 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #391 #2 #391 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #176 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #176 #1 #176 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #17 (cons #255 (cons #255 nil)))))) #782 #4 #782 #4)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #242 (cons #255 nil)) #242 #1 #242 #1)
+  (cons (rx (cons #255 (cons #229 nil)) #484 #2 #484 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #227 (cons #255 nil)) #227 #1 #227 #1)
+  (cons (rx (cons #114 (cons #255 (cons #255 nil))) #114 #1 #114 #1)
+  (cons (rx (cons #124 (cons #94 (cons #255 nil))) #124 #1 #124 #1)
+  (cons (rx (cons #255 (cons #252 (cons #255 (cons #255 nil)))) #507 #2 #507 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #17 (cons #255 (cons #255 (cons #255 nil))))) #272 #2 #272 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #230 nil)))))) #1505 #6 #1505 #6)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #227 (cons #255 (cons #141 (cons #255 (cons #255 nil))))) #227 #1 #227 #1)
+  (cons (rx (cons #255 (cons #255 (cons #221 (cons #32 (cons #255 nil))))) #731 #3 #731 #3)
+  (cons (rx (cons #255 (cons #41 (cons #255 (cons #255 (cons #188 (cons #255 nil)))))) #296 #2 #296 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #210 (cons #255 nil)) #210 #1 #210 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #33 (cons #163 nil))) #288 #2 #288 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #243 (cons #255 nil))))) #1008 #4 #1008 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #52 nil)))) #817 #4 #817 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #237 (cons #158 (cons #255 (cons #255 (cons #255 (cons #12 nil)))))) #237 #1 #237 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #241 (cons #255 (cons #255 (cons #255 nil))))) #496 #2 #496 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #240 (cons #85 (cons #255 (cons #255 nil)))))) #750 #3 #750 #3)
+  (cons (rx (cons #255 (cons #112 (cons #255 (cons #255 (cons #194 nil))))) #367 #2 #367 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #231 (cons #231 (cons #255 nil))))) #741 #3 #741 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #51 (cons #255 nil)) #51 #1 #51 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #153 (cons #255 (cons #80 (cons #255 nil)))))) #663 #3 #663 #3)
+  (cons (rx (cons #255 (cons #64 (cons #255 (cons #255 (cons #255 nil))))) #319 #2 #319 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #206 (cons #255 nil)))) #716 #3 #716 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #250 nil) #250 #1 #250 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #9 nil))))) #1029 #5 #1029 #5)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #10 (cons #255 nil)) #10 #1 #10 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #143 (cons #255 (cons #255 (cons #46 nil)))))) #653 #3 #653 #3)
+  (cons (rx (cons #255 (cons #255 (cons #133 (cons #255 (cons #255 nil))))) #643 #3 #643 #3)
+  (cons (rx (cons #61 (cons #107 (cons #255 (cons #255 (cons #15 nil))))) #61 #1 #61 #1)
+  (cons (rx (cons #130 (cons #255 (cons #177 (cons #255 (cons #255 (cons #255 nil)))))) #130 #1 #130 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #215 (cons #255 (cons #18 (cons #255 nil))))) #470 #2 #470 #2)
+  (cons (rx (cons #180 (cons #202 (cons #255 (cons #255 nil)))) #180 #1 #180 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #248 (cons #255 nil)))))) #1268 #5 #1268 #5)
+  (cons (rx (cons #255 (cons #255 (cons #136 (cons #85 (cons #255 (cons #2 nil)))))) #646 #3 #646 #3)
+  (cons (rx (cons #255 (cons #255 (cons #22 (cons #20 (cons #35 nil))))) #532 #3 #532 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #100 nil)) #355 #2 #355 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #102 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #102 #1 #102 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 (cons #240 (cons #255 nil))) #495 #2 #495 #2)
+  (cons (rx (cons #50 nil) #50 #1 #50 #1)
+  (cons (rx (cons #255 (cons #74 nil)) #329 #2 #329 #2)
+  (cons (rx (cons #255 (cons #255 (cons #31 (cons #255 (cons #255 (cons #255 nil)))))) #541 #3 #541 #3)
+  (cons (rx (cons #183 nil) #183 #1 #183 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #178 (cons #255 (cons #255 (cons #244 (cons #69 nil)))))) #433 #2 #433 #2)
+  (cons (rx (cons #255 (cons #171 (cons #26 nil))) #426 #2 #426 #2)
+  (cons (rx (cons #44 (cons #201 nil)) #44 #1 #44 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #13 (cons #255 (cons #255 (cons #196 nil)))))) #523 #3 #523 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #189 (cons #204 (cons #83 (cons #255 nil))))) #444 #2 #444 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #116 (cons #255 (cons #255 (cons #255 nil)))))) #626 #3 #626 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #43 nil))) #553 #3 #553 #3)
+  (cons (rx (cons #43 (cons #76 nil)) #43 #1 #43 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #198 (cons #116 nil)) #198 #1 #198 #1)
+  (cons (rx (cons #7 (cons #255 (cons #255 (cons #150 (cons #214 (cons #255 nil)))))) #7 #1 #7 #1)
+  (cons (rx (cons #153 (cons #192 (cons #255 (cons #255 (cons #255 nil))))) #153 #1 #153 #1)
+  (cons (rx (cons #255 (cons #17 (cons #242 (cons #255 (cons #249 nil))))) #272 #2 #272 #2)
+  (cons (rx (cons #255 (cons #222 (cons #38 (cons #255 nil)))) #477 #2 #477 #2)
+  (cons (rx (cons #129 (cons #86 (cons #255 nil))) #129 #1 #129 #1)
+  (cons (rx (cons #237 (cons #255 (cons #27 (cons #255 (cons #255 nil))))) #237 #1 #237 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #142 nil)))) #907 #4 #907 #4)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #20 (cons #255 (cons #255 nil)))) #275 #2 #275 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #123 (cons #245 (cons #255 nil)))) #378 #2 #378 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #101 (cons #255 (cons #68 (cons #247 (cons #255 (cons #255 nil)))))) #101 #1 #101 #1)
+  (cons (rx (cons #255 (cons #60 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #315 #2 #315 #2)
+  (cons (rx (cons #255 (cons #126 (cons #145 (cons #255 nil)))) #381 #2 #381 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #159 nil) #159 #1 #159 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #235 (cons #136 (cons #255 (cons #255 nil)))) #235 #1 #235 #1)
+  (cons (rx (cons #255 (cons #255 (cons #248 (cons #255 (cons #166 nil))))) #758 #3 #758 #3)
+  (cons (rx (cons #255 (cons #121 nil)) #376 #2 #376 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #198 nil)))) #963 #4 #963 #4)
+  (cons (rx (cons #238 (cons #255 (cons #255 (cons #115 nil)))) #238 #1 #238 #1)
+  (cons (rx (cons #255 (cons #215 (cons #100 (cons #255 (cons #157 (cons #179 nil)))))) #470 #2 #470 #2)
+  (cons (rx (cons #163 (cons #255 (cons #255 (cons #85 (cons #255 nil))))) #163 #1 #163 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #232 (cons #255 (cons #255 (cons #39 (cons #255 nil))))) #232 #1 #232 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #59 (cons #255 (cons #255 (cons #205 (cons #255 (cons #255 nil)))))) #59 #1 #59 #1)
+  (cons (rx (cons #49 (cons #255 (cons #255 (cons #163 (cons #255 (cons #255 nil)))))) #49 #1 #49 #1)
+  (cons (rx (cons #255 (cons #255 (cons #68 (cons #255 (cons #255 (cons #232 nil)))))) #578 #3 #578 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #237 (cons #210 (cons #255 nil)))))) #1002 #4 #1002 #4)
+  (cons (rx (cons #190 (cons #52 (cons #39 (cons #3 (cons #36 nil))))) #190 #1 #190 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #252 nil)))))) #1527 #6 #1527 #6)
+  (cons (rx (cons #255 (cons #255 (cons #103 nil))) #613 #3 #613 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #221 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #221 #1 #221 #1)
+  (cons (rx (cons #255 (cons #214 (cons #167 (cons #255 (cons #255 (cons #78 nil)))))) #469 #2 #469 #2)
+  (cons (rx (cons #255 (cons #255 (cons #52 nil))) #562 #3 #562 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #112 (cons #255 nil))) #367 #2 #367 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #251 (cons #255 nil)) #251 #1 #251 #1)
+  (cons (rx (cons #69 (cons #255 nil)) #69 #1 #69 #1)
+  (cons (rx (cons #255 (cons #235 nil)) #490 #2 #490 #2)
+  (cons (rx (cons #255 (cons #43 (cons #255 (cons #83 (cons #255 nil))))) #298 #2 #298 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #160 (cons #255 (cons #255 (cons #255 nil)))) #160 #1 #160 #1)
+  (cons (rx (cons #255 (cons #255 (cons #161 (cons #255 nil)))) #671 #3 #671 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #255 (cons #255 (cons #138 (cons #217 nil)))) #648 #3 #648 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #39 nil) #39 #1 #39 #1)
+  (cons (rx (cons #197 nil) #197 #1 #197 #1)
+  (cons (rx (cons #90 (cons #255 (cons #255 (cons #88 (cons #255 nil))))) #90 #1 #90 #1)
+  (cons (rx (cons #174 nil) #174 #1 #174 #1)
+  (cons (rx (cons #172 (cons #255 (cons #255 nil))) #172 #1 #172 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #122 (cons #255 (cons #255 (cons #255 (cons #243 nil))))) #122 #1 #122 #1)
+  (cons (rx (cons #255 (cons #127 (cons #255 (cons #255 nil)))) #382 #2 #382 #2)
+  (cons (rx (cons #255 (cons #33 (cons #255 (cons #255 nil)))) #288 #2 #288 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #198 (cons #255 (cons #255 (cons #255 nil)))) #198 #1 #198 #1)
+  (cons (rx (cons #255 (cons #255 (cons #75 (cons #255 (cons #255 (cons #140 nil)))))) #585 #3 #585 #3)
+  (cons (rx (cons #57 (cons #255 (cons #255 (cons #12 nil)))) #57 #1 #57 #1)
+  (cons (rx (cons #255 (cons #174 (cons #255 (cons #231 (cons #255 (cons #255 nil)))))) #429 #2 #429 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #223 nil) #223 #1 #223 #1)
+  (cons (rx (cons #255 (cons #110 (cons #255 nil))) #365 #2 #365 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #135 nil) #135 #1 #135 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #11 nil) #11 #1 #11 #1)
+  (cons (rx (cons #255 (cons #255 (cons #87 (cons #255 nil)))) #597 #3 #597 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #149 (cons #255 (cons #255 (cons #255 nil))))) #404 #2 #404 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #102 (cons #255 (cons #94 (cons #186 (cons #255 nil))))) #102 #1 #102 #1)
+  (cons (rx (cons #255 (cons #186 (cons #99 (cons #255 (cons #255 nil))))) #441 #2 #441 #2)
+  (cons (rx (cons #255 (cons #205 nil)) #460 #2 #460 #2)
+  (cons (rx (cons #255 (cons #93 (cons #60 (cons #255 (cons #223 (cons #255 nil)))))) #348 #2 #348 #2)
+  (cons (rx (cons #255 (cons #37 nil)) #292 #2 #292 #2)
+  (cons (rx (cons #255 (cons #12 (cons #255 (cons #255 (cons #255 nil))))) #267 #2 #267 #2)
+  (cons (rx (cons #255 (cons #209 (cons #255 nil))) #464 #2 #464 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #132 (cons #155 (cons #24 nil))) #132 #1 #132 #1)
+  (cons (rx (cons #128 (cons #255 (cons #255 (cons #203 (cons #255 (cons #255 nil)))))) #128 #1 #128 #1)
+  (cons (rx (cons #159 nil) #159 #1 #159 #1)
+  (cons (rx (cons #255 (cons #21 (cons #255 (cons #255 (cons #218 (cons #209 nil)))))) #276 #2 #276 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #6 (cons #247 nil))) #261 #2 #261 #2)
+  (cons (rx (cons #255 (cons #182 (cons #255 nil))) #437 #2 #437 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #200 (cons #160 nil)))) #710 #3 #710 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #252 (cons #155 (cons #255 (cons #36 nil)))) #252 #1 #252 #1)
+  (cons (rx (cons #255 (cons #70 (cons #12 nil))) #325 #2 #325 #2)
+  (cons (rx (cons #255 (cons #252 nil)) #507 #2 #507 #2)
+  (cons (rx (cons #255 (cons #105 (cons #9 nil))) #360 #2 #360 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #39 nil))) #549 #3 #549 #3)
+  (cons (rx (cons #104 (cons #28 nil)) #104 #1 #104 #1)
+  (cons (rx (cons #255 (cons #255 (cons #124 (cons #40 (cons #255 nil))))) #634 #3 #634 #3)
+  (cons (rx (cons #255 (cons #255 (cons #185 (cons #233 nil)))) #695 #3 #695 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #179 (cons #255 (cons #173 (cons #255 nil))))) #434 #2 #434 #2)
+  (cons (rx (cons #82 (cons #180 nil)) #82 #1 #82 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #159 (cons #237 (cons #255 (cons #255 (cons #131 nil))))) #159 #1 #159 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #156 nil)))) #921 #4 #921 #4)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #2 (cons #255 (cons #180 (cons #255 nil)))) #2 #1 #2 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #210 (cons #78 nil))))) #975 #4 #975 #4)
+  (cons (rx (cons #255 (cons #255 (cons #139 (cons #255 (cons #255 (cons #255 nil)))))) #649 #3 #649 #3)
+  (cons (rx (cons #165 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #165 #1 #165 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #119 (cons #255 (cons #255 nil)))))) #884 #4 #884 #4)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #105 (cons #70 (cons #255 nil))) #105 #1 #105 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #11 (cons #224 nil)))) #521 #3 #521 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #235 nil)) #490 #2 #490 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #171 (cons #255 (cons #255 (cons #14 (cons #255 nil)))))) #426 #2 #426 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #144 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #144 #1 #144 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #141 nil)))))) #1416 #6 #1416 #6)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #229 (cons #255 (cons #255 (cons #255 (cons #52 nil)))))) #484 #2 #484 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #95 nil) #95 #1 #95 #1)
+  (cons (rx (cons #3 nil) #3 #1 #3 #1)
+  (cons (rx (cons #159 (cons #255 (cons #255 nil))) #159 #1 #159 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #154 (cons #27 (cons #172 (cons #255 nil)))) #154 #1 #154 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #174 (cons #255 (cons #255 (cons #255 (cons #179 (cons #255 nil)))))) #174 #1 #174 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #37 (cons #163 (cons #255 (cons #42 (cons #92 nil))))) #37 #1 #37 #1)
+  (cons (rx (cons #255 (cons #255 (cons #225 (cons #203 (cons #255 (cons #255 nil)))))) #735 #3 #735 #3)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #124 (cons #26 (cons #187 (cons #255 nil))))) #379 #2 #379 #2)
+  (cons (rx (cons #18 (cons #255 (cons #255 nil))) #18 #1 #18 #1)
+  (cons (rx (cons #193 (cons #255 (cons #91 (cons #255 (cons #255 (cons #7 nil)))))) #193 #1 #193 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #1 (cons #255 (cons #255 (cons #255 (cons #156 nil))))) #1 #1 #1 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #253 nil) #253 #1 #253 #1)
+  (cons (rx (cons #255 (cons #140 (cons #9 nil))) #395 #2 #395 #2)
+  (cons (rx (cons #221 (cons #250 (cons #255 (cons #255 (cons #255 (cons #35 nil)))))) #221 #1 #221 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #28 (cons #255 (cons #255 (cons #41 nil))))) #283 #2 #283 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #174 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #174 #1 #174 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #96 (cons #255 (cons #255 nil))) #96 #1 #96 #1)
+  (cons (rx (cons #131 nil) #131 #1 #131 #1)
+  (cons (rx (cons #255 (cons #90 (cons #255 nil))) #345 #2 #345 #2)
+  (cons (rx (cons #196 (cons #189 nil)) #196 #1 #196 #1)
+  (cons (rx (cons #255 (cons #255 (cons #6 (cons #255 nil)))) #516 #3 #516 #3)
+  (cons (rx (cons #255 (cons #29 (cons #255 nil))) #284 #2 #284 #2)
+  (cons (rx (cons #255 (cons #168 (cons #255 (cons #255 (cons #255 nil))))) #423 #2 #423 #2)
+  (cons (rx (cons #191 (cons #218 nil)) #191 #1 #191 #1)
+  (cons (rx (cons #191 (cons #55 nil)) #191 #1 #191 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #199 (cons #255 nil))))) #964 #4 #964 #4)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #189 (cons #255 (cons #219 (cons #255 nil)))) #189 #1 #189 #1)
+  (cons (rx (cons #21 (cons #255 nil)) #21 #1 #21 #1)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #255 (cons #137 nil))) #647 #3 #647 #3)
+  (cons (rx (cons #255 (cons #121 (cons #255 (cons #35 nil)))) #376 #2 #376 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #38 nil))))) #1058 #5 #1058 #5)
+  (cons (rx (cons #255 (cons #3 (cons #255 (cons #255 (cons #255 nil))))) #258 #2 #258 #2)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx (cons #255 (cons #98 (cons #255 (cons #255 nil)))) #353 #2 #353 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #208 (cons #72 (cons #255 nil))) #208 #1 #208 #1)
+  (cons (rx (cons #255 (cons #255 (cons #163 nil))) #673 #3 #673 #3)
+  (cons (rx (cons #255 (cons #255 (cons #28 (cons #255 nil)))) #538 #3 #538 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #55 (cons #255 (cons #255 nil)))) #310 #2 #310 #2)
+  (cons (rx (cons #255 (cons #231 (cons #255 (cons #255 nil)))) #486 #2 #486 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #29 (cons #12 (cons #112 nil)))) #284 #2 #284 #2)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #207 (cons #255 (cons #255 (cons #255 nil)))) #207 #1 #207 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #243 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #498 #2 #498 #2)
+  (cons (rx (cons #44 (cons #255 (cons #255 nil))) #44 #1 #44 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 (cons #255 (cons #100 nil))) #610 #3 #610 #3)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #161 nil) #161 #1 #161 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #182 (cons #255 (cons #131 nil))) #182 #1 #182 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #91 (cons #255 (cons #255 nil))) #91 #1 #91 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #128 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #128 #1 #128 #1)
+  (cons (rx (cons #255 (cons #255 (cons #176 (cons #255 (cons #255 (cons #255 nil)))))) #686 #3 #686 #3)
+  (cons (rx (cons #194 (cons #255 (cons #165 (cons #216 nil)))) #194 #1 #194 #1)
+  (cons (rx (cons #208 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #208 #1 #208 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #112 (cons #255 (cons #255 (cons #255 nil)))) #112 #1 #112 #1)
+  (cons (rx (cons #255 (cons #151 (cons #93 (cons #255 (cons #152 (cons #255 nil)))))) #406 #2 #406 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 nil))) #18446744073709551615 #3 #4294967295 #3)
+  (cons (rx (cons #255 (cons #255 (cons #212 (cons #255 nil)))) #722 #3 #722 #3)
+  (cons (rx (cons #255 (cons #255 nil)) #18446744073709551615 #2 #4294967295 #2)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #50 (cons #154 nil))))) #815 #4 #815 #4)
+  (cons (rx (cons #249 nil) #249 #1 #249 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #246 (cons #255 (cons #255 (cons #36 nil)))))) #756 #3 #756 #3)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #176 nil)) #431 #2 #431 #2)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #192 nil)))) #957 #4 #957 #4)
+  (cons (rx (cons #17 (cons #255 (cons #255 (cons #255 (cons #14 nil))))) #17 #1 #17 #1)
+  (cons (rx (cons #255 nil) #18446744073709551615 #1 #4294967295 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4)
+  (cons (rx (cons #255 (cons #86 (cons #255 (cons #171 (cons #81 nil))))) #341 #2 #341 #2)
+  (cons (rx (cons #153 (cons #10 (cons #204 (cons #255 (cons #27 nil))))) #153 #1 #153 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil))))) #18446744073709551615 #5 #4294967295 #5)
+  (cons (rx (cons #255 (cons #255 (cons #212 (cons #255 nil)))) #722 #3 #722 #3)
+  (cons (rx (cons #169 nil) #169 #1 #169 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #67 (cons #255 nil)) #67 #1 #67 #1)
+  (cons (rx nil #18446744073709551615 #0 #4294967295 #0)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 (cons #255 nil)))))) #18446744073709551615 #6 #4294967295 #6)
+  (cons (rx (cons #199 (cons #255 (cons #255 (cons #255 (cons #199 nil))))) #199 #1 #199 #1)
+  (cons (rx (cons #171 (cons #255 (cons #255 (cons #255 (cons #9 nil))))) #171 #1 #171 #1)
+  (cons (rx (cons #207 (cons #255 (cons #255 nil))) #207 #1 #207 #1)
+  (cons (rx (cons #255 (cons #255 (cons #255 (cons #255 nil)))) #18446744073709551615 #4 #4294967295 #4) nil))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+rvl-agrees-with-c : all-rx inputs-from-c ≡ true
+rvl-agrees-with-c = refl
+
+all-w : Word → Word → (Word → Bool) → Bool
+all-w lo n p = %welimP (λ v → Bool) n true (λ k h → andB (p (%wadd lo k)) h)
+
+-- ── 4. the 32-bit add never wraps before the check ───────────────────────────────────
+-- the loop only goes on from an accumulator that passed the check (≤ 2^31-1), so the next add is at
+-- most 2^31-1 + 255. every byte against the largest such accumulator: the sum is below 2^32, so
+-- `wrap` is the identity and the check sees the true sum
+no-wrap-32 : all-w #0 #256 (λ s → %wlt (%wadd #2147483647 s) #4294967296) ≡ true
+no-wrap-32 = refl
+
+-- and wrapping is monotone below 2^32: for every accumulator a in the top 4096 values that pass and
+-- every byte, wrap is the identity on a + s
+no-wrap-32-window : all-w #2147479552 #4096 (λ a → all-w #0 #256 (λ s → %weq (wrap true (%wadd a s)) (%wadd a s))) ≡ true
+no-wrap-32-window = refl
+
+-- ── 5. the field as a run: m bytes of 255, then a final byte t < 255 ─────────────────────
+-- the same add-byte, iterated m times from the first 255; this is rvl on 255^m t, proved below for
+-- every m ≤ 40 and every t, and lets the 32-bit edge run on a field of 8,421,505 bytes
+run-acc : Bool → Word → Opt Word
+run-acc narrow m = %welimP (λ v → Opt Word) (%wsub m #1) (some #255)
+  (λ k h → case h of none → none; some a → add-byte narrow a #255)
+
+rvl-run : Bool → Word → Word → Word
+rvl-run narrow m t = if %weq m #0 then t
+  else (case run-acc narrow m of
+          none → rvl-error narrow
+          some a → (case add-byte narrow a t of none → rvl-error narrow; some b → b))
+
+-- 255^m t as bytes
+field : Word → Word → List Word
+field m t = %welimP (λ v → List Word) m (cons t nil) (λ k h → cons #255 h)
+
+run-is-rvl : all-w #0 #41 (λ m → all-w #0 #255 (λ t →
+               andB (%weq (rvl-run true m t) (rv-len (rvl true (field m t))))
+                    (%weq (rvl-run false m t) (rv-len (rvl false (field m t)))))) ≡ true
+run-is-rvl = refl
+
+-- the value of 255^m t is 255·m + t at 64 bits, for every m ≤ 40 and t
+run-value-64 : all-w #0 #41 (λ m → all-w #0 #255 (λ t → %weq (rvl-run false m t) (%wadd (%wmul #255 m) t))) ≡ true
+run-value-64 = refl
+
+-- ── 6. the 32-bit edge ─────────────────────────────────────────────────────────────
+-- 2^31-1 = 255 · 8421504 + 127. the field 255^8421504 127 decodes to 2^31-1; with t = 128 it is
+-- the error. the c (harness, Rvl_t = uint32_t, on the 8,421,505 real bytes) leaves the same:
+-- 2147483646 for t = 126, 2147483647 for 127, 4294967295 for 128 and 129
+edge-127 : rvl-run true #8421504 #127 ≡ #2147483647
+edge-127 = refl
+
+edge-128 : rvl-run true #8421504 #128 ≡ #4294967295
+edge-128 = refl
+
+-- ── 7. the error value is never a length ─────────────────────────────────────────────
+-- the run from a given accumulator: j more bytes of 255, then t. this is rvl-run with its first
+-- m - j turns already taken (run-from-is-run below)
+run-from : Bool → Word → Word → Word → Word
+run-from narrow a0 j t =
+  case %welimP (λ v → Opt Word) j (some a0) (λ k h → case h of none → none; some a → add-byte narrow a #255) of
+    none → rvl-error narrow
+    some a → (case add-byte narrow a t of none → rvl-error narrow; some b → b)
+
+run-from-is-run : all-w #1 #40 (λ m → all-w #0 #255 (λ t → %weq (run-from true #255 (%wsub m #1) t) (rvl-run true m t))) ≡ true
+run-from-is-run = refl
+
+-- after 8421440 bytes of 255 the 32-bit accumulator is 255 · 8421440 = 2147467200, no error yet
+acc-8421440 : run-acc true #8421440 ≡ some #2147467200
+acc-8421440 = refl
+
+-- 32 bits: from there, for every j < 128 more bytes of 255 (the run lengths 8421440 .. 8421567
+-- around the edge) and every final t, the result is the value 255·m + t when that is ≤ 2^31-1 and
+-- rvl_error otherwise, never anything between: acceptance is exactly value ≤ 2^31-1, and an
+-- accepted value is below rvl_error
+accept-exact-32 : all-w #0 #128 (λ j → all-w #0 #255 (λ t →
+                    let v = %wadd (%wmul #255 (%wadd #8421440 j)) t
+                    in if %wlt #2147483647 v
+                       then %weq (run-from true #2147467200 j t) #4294967295
+                       else %weq (run-from true #2147467200 j t) v)) ≡ true
+accept-exact-32 = refl
+
+-- 64 bits: each byte read adds at most 255, so a field of u bytes decodes to at most 255·u; the
+-- error 2^64-1 would take 72,340,172,838,076,673 bytes of input. checked for every input in
+-- inputs-from-c and every run m ≤ 40 below
+value-le-255-used : all-w #0 #41 (λ m → all-w #0 #255 (λ t →
+                      not (%wlt (%wmul #255 (%wadd m #1)) (rvl-run false m t)))) ≡ true
+value-le-255-used = refl
+
+error-out-of-reach-64 : %wlt (%wmul #255 #72340172838076672) #18446744073709551615 ≡ true
+error-out-of-reach-64 = refl
+
+-- ── 8. the encoder (lib/lz4.c:1246-1250) and the round trip ───────────────────────────
+-- `len = litLength - RUN_MASK; for(; len >= 255 ; len-=255) *op++ = 255; *op++ = (BYTE)len;`
+-- for a run of len: len / 255 bytes of 255, then len mod 255
+encode : Word → List Word
+encode len = field (%wdiv len #255) (%wmod len #255)
+
+round-trip : all-w #0 #20001 (λ len → andB (%weq (rv-len (rvl false (encode len))) len)
+                                           (%weq (rv-len (rvl true (encode len))) len)) ≡ true
+round-trip = refl
+
+-- the longest literal run the compressor writes is LZ4_MAX_INPUT_SIZE = 0x7E000000 (lib/lz4.h:260),
+-- an extension of 0x7E000000 - 15. at 32 bits it decodes, with 33,554,446 values to spare below 2^31-1
+max-input-decodes-32 : rvl-run true (%wdiv #2113929201 #255) (%wmod #2113929201 #255) ≡ #2113929201
+max-input-decodes-32 = refl
+
+#show rvl true (cons #255 (cons #255 (cons #10 nil)))
+#show rvl true (cons #255 (cons #255 nil))
+#show rvl-run true #8421504 #127
+#show rvl-run true #8421504 #128
